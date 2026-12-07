@@ -24,7 +24,7 @@ LABELS = {PRICE: 'Electricity Price (EUR/MWh)',
 MODEL_COLORS = {'BJ-8':'#CC3311','SARIMA':'#0077BB','Seasonal Naive':'#009988',
                 'ARMA':'#EE7733','ARIMA':'#33BBEE','Holt-Winters':'#AA3377',
                 'Average':'#BBBBBB','Naive':'#777777','Drift':'#999933','SES':'#555555'}
-ACTUAL_COLOR = '#222222'
+ACTUAL_COLOR = '#8096ad'
 METRIC_COLS = ['MSE','RMSE','MAE','Error Mean','Error Variance']
 
 @st.cache_data
@@ -69,6 +69,40 @@ def line_chart(data, title, ylabel, slider=True, colors=None):
 def correlations(series, lag):
     return acf(series,nlags=lag,fft=True), pacf(series,nlags=lag,method='ld')
 
+def gpac_table(acf_values, j_max=10, k_max=10):
+
+    gpac = np.full((j_max, k_max), np.nan)
+
+    for j in range(j_max):
+
+        for k in range(1, k_max + 1):
+
+            denominator = np.zeros((k, k))
+
+            for row in range(k):
+                for col in range(k):
+
+                    lag = abs(j + row - col)
+                    denominator[row, col] = acf_values[lag]
+
+            numerator = denominator.copy()
+
+            for row in range(k):
+                numerator[row, -1] = acf_values[j + row + 1]
+
+            det_den = np.linalg.det(denominator)
+            det_num = np.linalg.det(numerator)
+
+            if abs(det_den) > 1e-12:
+                gpac[j, k - 1] = det_num / det_den
+
+    return pd.DataFrame(
+        gpac,
+        index=range(j_max),
+        columns=range(1, k_max + 1)
+    )
+
+
 def correlation_plot(values,n,title):
     bound=1.96/np.sqrt(n)
     fig=go.Figure(go.Bar(x=np.arange(len(values)),y=values,marker_color='steelblue'))
@@ -100,11 +134,13 @@ def fit_order(y, order, seasonal, horizon):
     # Fit SARIMAX on the chosen training window and forecast from the end of training
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
-        r=SARIMAX(y.values,order=order,seasonal_order=seasonal).fit(disp=False,maxiter=200)
+        # Undifferenced models need a constant, otherwise forecasts decay to 0 instead of the mean
+        trend='c' if order[1]+seasonal[1]==0 else 'n'
+        r=SARIMAX(y.values,order=order,seasonal_order=seasonal,trend=trend).fit(disp=False,maxiter=200)
     skip=order[1]+seasonal[1]*seasonal[3]          # drop start-up residuals from differencing
     resid=pd.Series(r.resid[skip:],index=y.index[skip:])
     fc=r.get_forecast(horizon); ci=fc.conf_int(alpha=.05)
-    lb=acorr_ljungbox(resid,lags=[24,48])
+    lb=acorr_ljungbox(resid,lags=[24,48],model_df=order[0]+order[2]+seasonal[0]+seasonal[2])
     return {'aic':r.aic,'bic':r.bic,'resid':resid,'fitted':pd.Series(r.fittedvalues[skip:],index=y.index[skip:]),
             'forecast':fc.predicted_mean,'lower':ci[:,0],'upper':ci[:,1],
             'params':pd.DataFrame({'Estimate':r.params,'Std. Error':r.bse},index=r.param_names),
@@ -190,14 +226,14 @@ with tab2:
         c1,c2=st.columns(2)
         variable=c1.selectbox('Select variable',variables,index=variables.index(PRICE),format_func=lambda x:LABELS.get(x,x))
         transformation=c2.selectbox('Transformation',['Original','First Difference','Seasonal Difference (24)','First + Seasonal Difference'])
-        st.caption('Training data only. Selections apply to the first two sub-tabs; STL always uses the original price.')
+        st.caption('Training data only. Selections apply to Series, Stationarity and GPAC; STL always uses the original price.')
     series=train[variable].copy()
     if transformation=='First Difference': series=series.diff()
     elif transformation=='Seasonal Difference (24)': series=series.diff(24)
     elif transformation=='First + Seasonal Difference': series=series.diff().diff(24)
     series=series.dropna()
     label=LABELS.get(variable,variable)
-    s1,s2,s3=st.tabs(['Series & ACF/PACF','Stationarity','Correlation & STL'])
+    s1,s2,s3,s4=st.tabs(['Series & ACF/PACF','Stationarity','Correlation & STL','GPAC'])
     with s1:
         st.plotly_chart(line_chart(series.to_frame(label),'',label),width='stretch')
         st.caption('Drag horizontally to zoom; the y-axis remains fixed.')
@@ -233,6 +269,12 @@ with tab2:
         st.plotly_chart(format_figure(fig,750,time_axis=True),width='stretch')
         st.caption('The report uses a 24-hour period; weekly STL is additional interactive exploration.')
 
+    with s4:
+        stride=st.radio('GPAC lag spacing',[1,24],format_func=lambda n:'Ordinary GPAC' if n==1 else 'Seasonal GPAC (24 hours)',horizontal=True)
+        g=gpac_table(acf(series,nlags=20*stride,fft=True)[::stride],10,10)
+        st.plotly_chart(format_figure(px.imshow(g,text_auto='.2f',color_continuous_scale='RdBu_r',zmin=-1,zmax=1,aspect='auto',labels={'x':'k','y':'j'}),520),width='stretch')
+        st.caption('Selected training series and transformation. Blank cells indicate near-singular denominators.')
+
 #%%
 with tab_order:
     st.header('Model Order Explorer')
@@ -254,81 +296,87 @@ with tab_order:
         if kind=='ARMA': d=0
         order=(int(p),int(d),int(q)); seasonal=(int(P),int(D),int(Q),24 if kind=='SARIMA' else 0)
         st.caption(f'Report model for this family: **{order_label(kind,ro,rso)}** (defaults). Seasonal period s = 24.')
-    y=train[PRICE].iloc[-weeks*168:]
-    label=order_label(kind,order,seasonal)
-    try:
-        with st.spinner(f'Fitting {label} on {len(y):,} hours…'):
-            res=fit_order(y,order,seasonal,horizon)
-    except Exception as e:
-        st.error(f'{label} could not be estimated: {e}'); st.stop()
-    actual=test[PRICE].iloc[:horizon]; err=actual.values-res['forecast']; rmse=float(np.sqrt(np.mean(err**2)))
-    lb_p=res['lb'].lb_pvalue.iloc[0]
-    st.subheader(label+(' — report model' if (order,seasonal)==REPORT[kind] else ''))
-    c=st.columns(4)
-    c[0].metric('AIC',f"{res['aic']:,.1f}"); c[1].metric('BIC',f"{res['bic']:,.1f}")
-    c[2].metric(f'Test RMSE ({horizon} h)',f'{rmse:.2f}',help='Fixed-origin forecast from the end of training.')
-    c[3].metric('Ljung–Box p (lag 24)',f'{lb_p:.3f}',delta='white noise' if lb_p>=.05 else 'autocorrelated',delta_color='normal' if lb_p>=.05 else 'inverse')
-    if not res['converged']: st.warning('The optimiser did not fully converge; treat this fit with caution.')
-    # session history: keep each fit's forecast so different orders can be overlaid
-    hist=st.session_state.setdefault('order_hist_v4',{})
-    key=f'{label} | {weeks}w | {horizon}h'
-    hist[key]={'Model':label,'Window':f'{weeks} weeks','Horizon':f'{horizon} h','AIC':res['aic'],'BIC':res['bic'],'RMSE':rmse,'LB p (24)':lb_p,
-               '_fc':np.asarray(res['forecast']),'_weeks':weeks,'_h':horizon}
-    st.subheader('Fit and Forecast')
-    c1,c2,c3=st.columns([1,2.2,.8])
-    show_ci=c3.toggle('95% interval',value=True,help='Interval for the current order only.')
-    span=c1.selectbox('Training history shown',[72,168,len(y)],index=1,format_func=lambda n:{72:'Last 72 hours',168:'Last week'}.get(n,f'Whole window ({weeks} weeks)'))
-    # Report model of this family is always available as a baseline; other orders come from this session
-    rk=order_label(kind,*REPORT[kind]); rkey=f'{rk} | {weeks}w | {horizon}h'
-    if rkey not in hist:
-        r0=fit_order(y,*REPORT[kind],horizon); e0=actual.values-r0['forecast']
-        hist[rkey]={'Model':rk,'Window':f'{weeks} weeks','Horizon':f'{horizon} h','AIC':r0['aic'],'BIC':r0['bic'],'RMSE':float(np.sqrt(np.mean(e0**2))),
-                    'LB p (24)':r0['lb'].lb_pvalue.iloc[0],'_fc':np.asarray(r0['forecast']),'_weeks':weeks,'_h':horizon}
-    others=[k for k,v in hist.items() if k!=key and v.get('_weeks')==weeks and v.get('_h')==horizon and '_fc' in v]
-    overlay=c2.multiselect('Compare with other orders (same window and horizon)',others,default=[rkey] if rkey in others else [],
-                           format_func=lambda k:f"{hist[k]['Model']}  (RMSE {hist[k]['RMSE']:.2f})")
-    show=y.iloc[-span:]; fig=go.Figure()
-    fig.add_trace(go.Scattergl(x=show.index,y=show,name='Actual price',mode='lines',line=dict(color=ACTUAL_COLOR,width=1.3)))
-    fv=res['fitted'].iloc[-span:]
-    fig.add_trace(go.Scattergl(x=fv.index,y=fv,name='One-step fitted',mode='lines',line=dict(color='#EE7733',width=1.1,dash='dot')))
-    fig.add_trace(go.Scatter(x=actual.index,y=actual,name='Actual price',showlegend=False,mode='lines',line=dict(color=ACTUAL_COLOR,width=1.6)))
-    if show_ci:
-        fig.add_trace(go.Scatter(x=np.r_[actual.index,actual.index[::-1]],y=np.r_[res['upper'],res['lower'][::-1]],fill='toself',fillcolor='rgba(0,119,187,.13)',line=dict(width=0),name='95% interval',hoverinfo='skip'))
-    palette=['#888888','#AA3377','#009988','#EE7733','#CCBB44','#33BBEE']
-    for i,k in enumerate(overlay):
-        fig.add_trace(go.Scatter(x=actual.index,y=hist[k]['_fc'],name=hist[k]['Model'],mode='lines',line=dict(color=palette[i%len(palette)],width=1.6,dash='dash')))
-    fig.add_trace(go.Scatter(x=actual.index,y=res['forecast'],name=f'{label} (current)',mode='lines',line=dict(color='#0077BB',width=2.2)))
-    fig.add_vline(x=test.index[0].timestamp()*1000,line_dash='dash',line_color='gray')
-    fig.add_annotation(x=test.index[0].timestamp()*1000,y=1.02,yref='paper',text='forecast origin',showarrow=False,xanchor='left',font=dict(size=11,color='gray'))
-    # y-range from prices and point forecasts only, so a very wide interval does not flatten the plot
-    vals=np.concatenate([show.values,actual.values,np.asarray(res['forecast'])]+[hist[k]['_fc'] for k in overlay])
-    lo,hi=np.nanmin(vals),np.nanmax(vals); pad=.08*(hi-lo)
-    fig.update_layout(xaxis_title='Time (UTC)',yaxis_title='Price (EUR/MWh)',yaxis_range=[lo-pad,hi+pad])
-    fig=format_figure(fig,480,time_axis=True,slider=True); fig.update_layout(legend=dict(y=1.08,x=0,xanchor='left'),margin=dict(t=70))
-    st.plotly_chart(fig,width='stretch')
-    if overlay:
-        rows=[{'Model':f'{label} (current)','RMSE':rmse,'MAE':float(np.mean(np.abs(err)))}]+\
-             [{'Model':hist[k]['Model'],'RMSE':hist[k]['RMSE'],'MAE':float(np.mean(np.abs(actual.values-hist[k]['_fc'])))} for k in overlay]
-        metric_table(pd.DataFrame(rows).sort_values('RMSE'))
-    st.caption('Left of the dashed line: training data with one-step fitted values. Right: multi-step forecasts from the end of training against the actual test prices. '
-               'Change p/q to add more orders to the comparison list.')
-    c1,c2=st.columns(2)
-    with c1:
-        st.markdown('##### Residual ACF')
-        lag=st.slider('Lags',24,168,72,24,key='order_lag')
-        st.plotly_chart(correlation_plot(acf(res['resid'],nlags=lag,fft=True),len(res['resid']),''),width='stretch')
-        st.caption('Spikes at 24, 48, … mean daily seasonality is not yet captured.')
-    with c2:
-        st.markdown('##### Zero–Pole Plot (inverse roots)')
-        st.plotly_chart(root_plot(res['ar_roots'],res['ma_roots']),width='stretch')
-        st.caption('Inside the unit circle = stationary (AR) / invertible (MA). A pole and zero close together suggest cancellation, i.e. the order may be too high.')
-    with st.expander('Estimated parameters'):
-        st.dataframe(res['params'].style.format('{:.4f}'),width='stretch')
-    st.subheader('Orders tried this session')
-    board=pd.DataFrame([{k:v for k,v in r.items() if not k.startswith('_')} for r in hist.values()]).sort_values('AIC')
-    st.dataframe(board.style.format({'AIC':'{:,.1f}','BIC':'{:,.1f}','RMSE':'{:.2f}','LB p (24)':'{:.3f}'}).highlight_min(subset=['AIC'],color='#d4edda'),hide_index=True,width='stretch')
-    if st.button('Clear history'): st.session_state.order_hist_v4={}; st.rerun()
-    st.info('These fits use a short recent window for speed, so coefficients and errors differ from the full-sample models in the report. Compare AIC/BIC only between models fitted on the same window (and same differencing).')
+    requested=(kind,order,seasonal,weeks,horizon)
+    if st.button('Fit Model',type='primary'):
+        try:
+            with st.spinner('Fitting model…'):
+                result=fit_order(train[PRICE].iloc[-weeks*168:],order,seasonal,horizon)
+            st.session_state.active_fit=(requested,result)
+        except Exception as e:
+            st.error(f'Model fit failed: {e}')
+    if 'active_fit' not in st.session_state:
+        st.info('Choose an order and click Fit Model.')
+    else:
+        config,res=st.session_state.active_fit
+        if config!=requested:
+            st.info('Settings changed. Click Fit Model to update results.')
+        kind,order,seasonal,weeks,horizon=config
+        y=train[PRICE].iloc[-weeks*168:]
+        label=order_label(kind,order,seasonal)
+        actual=test[PRICE].iloc[:horizon]; err=actual.values-res['forecast']; rmse=float(np.sqrt(np.mean(err**2)))
+        lb_p=res['lb'].lb_pvalue.iloc[0]
+        st.subheader(label+(' — report-selected order' if (order,seasonal)==REPORT[kind] else ''))
+        c=st.columns(4)
+        c[0].metric('AIC',f"{res['aic']:,.1f}"); c[1].metric('BIC',f"{res['bic']:,.1f}")
+        c[2].metric(f'Test RMSE ({horizon} h)',f'{rmse:.2f}',help='Fixed-origin forecast from the end of training.')
+        c[3].metric('Ljung–Box p (lag 24)',f'{lb_p:.3f}',delta='Fail to reject' if lb_p>=.05 else 'autocorrelated',delta_color='normal' if lb_p>=.05 else 'inverse')
+        if not res['converged']: st.warning('The optimiser did not fully converge; treat this fit with caution.')
+        # session history: keep each fit's forecast so different orders can be overlaid
+        hist=st.session_state.setdefault('order_hist_v4',{})
+        key=f'{label} | {weeks}w | {horizon}h'
+        hist[key]={'Model':label,'Window':f'{weeks} weeks','Horizon':f'{horizon} h','AIC':res['aic'],'BIC':res['bic'],'RMSE':rmse,'LB p (24)':lb_p,
+                   '_fc':np.asarray(res['forecast']),'_weeks':weeks,'_h':horizon}
+        st.subheader('Fit and Forecast')
+        c1,c2,c3=st.columns([1,2.2,.8])
+        show_ci=c3.toggle('95% interval',value=True,help='Interval for the current order only.')
+        span=c1.selectbox('Training history shown',[72,168,len(y)],index=1,format_func=lambda n:{72:'Last 72 hours',168:'Last week'}.get(n,f'Whole window ({weeks} weeks)'))
+        # Report model of this family is always available as a baseline; other orders come from this session
+        rk=order_label(kind,*REPORT[kind]); rkey=f'{rk} | {weeks}w | {horizon}h'
+        others=[k for k,v in hist.items() if k!=key and v.get('_weeks')==weeks and v.get('_h')==horizon and '_fc' in v]
+        overlay=c2.multiselect('Compare with other orders (same window and horizon)',others,default=[rkey] if rkey in others else [],
+                               format_func=lambda k:f"{hist[k]['Model']}  (RMSE {hist[k]['RMSE']:.2f})")
+        show=y.iloc[-span:]; fig=go.Figure()
+        fig.add_trace(go.Scattergl(x=show.index,y=show,name='Actual price',mode='lines',line=dict(color=ACTUAL_COLOR,width=1.3)))
+        fv=res['fitted'].iloc[-span:]
+        fig.add_trace(go.Scattergl(x=fv.index,y=fv,name='One-step fitted',mode='lines',line=dict(color='#EE7733',width=1.1,dash='dot')))
+        fig.add_trace(go.Scatter(x=actual.index,y=actual,name='Actual price',showlegend=False,mode='lines',line=dict(color=ACTUAL_COLOR,width=1.6)))
+        if show_ci:
+            fig.add_trace(go.Scatter(x=np.r_[actual.index,actual.index[::-1]],y=np.r_[res['upper'],res['lower'][::-1]],fill='toself',fillcolor='rgba(0,119,187,.13)',line=dict(width=0),name='95% interval',hoverinfo='skip'))
+        palette=['#888888','#AA3377','#009988','#EE7733','#CCBB44','#33BBEE']
+        for i,k in enumerate(overlay):
+            fig.add_trace(go.Scatter(x=actual.index,y=hist[k]['_fc'],name=hist[k]['Model'],mode='lines',line=dict(color=palette[i%len(palette)],width=1.6,dash='dash')))
+        fig.add_trace(go.Scatter(x=actual.index,y=res['forecast'],name=f'{label} (current)',mode='lines',line=dict(color='#0077BB',width=2.2)))
+        fig.add_vline(x=test.index[0].timestamp()*1000,line_dash='dash',line_color='gray')
+        fig.add_annotation(x=test.index[0].timestamp()*1000,y=1.02,yref='paper',text='forecast origin',showarrow=False,xanchor='left',font=dict(size=11,color='gray'))
+        # y-range from prices and point forecasts only, so a very wide interval does not flatten the plot
+        vals=np.concatenate([show.values,actual.values,np.asarray(res['forecast'])]+[hist[k]['_fc'] for k in overlay])
+        lo,hi=np.nanmin(vals),np.nanmax(vals); pad=.08*(hi-lo)
+        fig.update_layout(xaxis_title='Time (UTC)',yaxis_title='Price (EUR/MWh)',yaxis_range=[lo-pad,hi+pad])
+        fig=format_figure(fig,480,time_axis=True,slider=True); fig.update_layout(legend=dict(y=1.08,x=0,xanchor='left'),margin=dict(t=70))
+        st.plotly_chart(fig,width='stretch')
+        if overlay:
+            rows=[{'Model':f'{label} (current)','RMSE':rmse,'MAE':float(np.mean(np.abs(err)))}]+\
+                 [{'Model':hist[k]['Model'],'RMSE':hist[k]['RMSE'],'MAE':float(np.mean(np.abs(actual.values-hist[k]['_fc'])))} for k in overlay]
+            metric_table(pd.DataFrame(rows).sort_values('RMSE'))
+        st.caption('Left of the dashed line: training data with one-step fitted values. Right: multi-step forecasts from the end of training against the actual test prices. '
+                   'Change p/q and click Fit Model to add more orders to the comparison list.')
+        c1,c2=st.columns(2)
+        with c1:
+            st.markdown('##### Residual ACF')
+            lag=st.slider('Lags',24,168,72,24,key='order_lag')
+            st.plotly_chart(correlation_plot(acf(res['resid'],nlags=lag,fft=True),len(res['resid']),''),width='stretch')
+            st.caption('Spikes at 24, 48, … mean daily seasonality is not yet captured.')
+        with c2:
+            st.markdown('##### Zero–Pole Plot (inverse roots)')
+            st.plotly_chart(root_plot(res['ar_roots'],res['ma_roots']),width='stretch')
+            st.caption('Inside the unit circle = stationary (AR) / invertible (MA). A pole and zero close together suggest cancellation, i.e. the order may be too high.')
+        with st.expander('Estimated parameters'):
+            st.dataframe(res['params'].style.format('{:.4f}'),width='stretch')
+        st.subheader('Orders tried this session')
+        board=pd.DataFrame([{k:v for k,v in r.items() if not k.startswith('_')} for r in hist.values()])
+        st.dataframe(board.style.format({'AIC':'{:,.1f}','BIC':'{:,.1f}','RMSE':'{:.2f}','LB p (24)':'{:.3f}'}),hide_index=True,width='stretch')
+        if st.button('Clear history'): st.session_state.order_hist_v4={}; st.session_state.pop('active_fit',None); st.rerun()
+        st.info('These fits use a short recent window for speed, so coefficients and errors differ from the full-sample models in the report. Compare AIC/BIC only between converged models fitted on the same window and differencing. Test RMSE is educational only; do not revise report model selection.')
 
 #%%
 with tab3:
