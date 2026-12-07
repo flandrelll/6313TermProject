@@ -1,0 +1,57 @@
+# =========================
+# Raw datasets
+# =========================
+/raw/
+
+# =========================
+# Intermediate datasets
+# =========================
+/DE_LU_electricity_weather_merged.csv
+
+# =========================
+# Archived reports
+# =========================
+/docs/*.zip
+
+# =========================
+# Python cache
+# =========================
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+.mypy_cache/
+
+# =========================
+# Virtual environments
+# =========================
+.venv/
+venv/
+env/
+
+# =========================
+# IDE settings
+# =========================
+.idea/
+.vscode/
+
+# =========================
+# Streamlit secrets
+# =========================
+.streamlit/secrets.toml
+.env
+.env.*
+
+# =========================
+# Temporary and system files
+# =========================
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+
+# =========================
+# Dashboard testing
+# =========================
+/Dashboard/test_app.py
